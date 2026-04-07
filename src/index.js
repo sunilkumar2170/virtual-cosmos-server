@@ -3,6 +3,15 @@ const express = require("express");
 const http = require("http");
 const { Server } = require("socket.io");
 const cors = require("cors");
+const mongoose = require("mongoose");
+const Message = require("./models/Message");
+const User = require("./models/User");
+const Session = require("./models/Session");
+
+// MongoDB Connect
+mongoose.connect(process.env.MONGODB_URI)
+  .then(() => console.log("✅ MongoDB connected"))
+  .catch(err => console.log("❌ MongoDB error:", err));
 
 const app = express();
 const server = http.createServer(app);
@@ -18,7 +27,6 @@ app.use(cors());
 app.use(express.json());
 
 const users = {};
-
 const PROXIMITY_RADIUS = 150;
 
 function getDistance(a, b) {
@@ -66,7 +74,6 @@ function checkProximity(socketId) {
         if (wasConnected) {
           socket.leave(roomId);
           otherSocket.leave(roomId);
-
           io.to(socketId).emit("proximity:disconnect", { with: otherId, roomId });
           io.to(otherId).emit("proximity:disconnect", { with: socketId, roomId });
         }
@@ -78,8 +85,21 @@ function checkProximity(socketId) {
 io.on("connection", (socket) => {
   console.log("User connected:", socket.id);
 
-  socket.on("user:join", ({ username, avatar, x, y }) => {
+  socket.on("user:join", async ({ username, avatar, x, y }) => {
     users[socket.id] = { userId: socket.id, username, avatar, x, y };
+
+    // User DB mein save karo
+    try {
+      await User.findOneAndUpdate(
+        { username },
+        { username, avatar, lastSeen: new Date() },
+        { upsert: true }
+      );
+      await Session.create({ socketId: socket.id, username, avatar });
+    } catch (e) {
+      console.log("DB user save error:", e.message);
+    }
+
     socket.emit("users:current", Object.values(users).filter(u => u.userId !== socket.id));
     socket.broadcast.emit("user:joined", users[socket.id]);
     console.log(`${username} joined the cosmos`);
@@ -93,19 +113,33 @@ io.on("connection", (socket) => {
     checkProximity(socket.id);
   });
 
-  socket.on("chat:message", ({ roomId, message }) => {
+  socket.on("chat:message", async ({ roomId, message }) => {
     if (!users[socket.id]) return;
-    io.to(roomId).emit("chat:message", {
+
+    const msg = {
       from: socket.id,
       username: users[socket.id].username,
       avatar: users[socket.id].avatar,
       message,
       roomId,
       timestamp: new Date().toISOString(),
-    });
+    };
+
+    // Message DB mein save karo
+    try {
+      await Message.create({
+        roomId,
+        from: socket.id,
+        username: users[socket.id].username,
+        message,
+      });
+    } catch (e) {
+      console.log("DB message save error:", e.message);
+    }
+
+    io.to(roomId).emit("chat:message", msg);
   });
 
-  // Typing indicator
   socket.on("chat:typing", ({ roomId }) => {
     if (!users[socket.id]) return;
     socket.to(roomId).emit("chat:typing", {
@@ -114,8 +148,18 @@ io.on("connection", (socket) => {
     });
   });
 
-  socket.on("disconnect", () => {
+  socket.on("disconnect", async () => {
     if (users[socket.id]) {
+     
+      try {
+        await Session.findOneAndUpdate(
+          { socketId: socket.id },
+          { leaveTime: new Date() }
+        );
+      } catch (e) {
+        console.log("DB session update error:", e.message);
+      }
+
       console.log(`${users[socket.id].username} left the cosmos`);
       socket.broadcast.emit("user:left", { userId: socket.id });
       delete users[socket.id];
